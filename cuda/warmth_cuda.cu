@@ -115,6 +115,10 @@ int main() {
     cudaFree(dout); dout = nullptr;
     cudaFree(da); da = nullptr;
     cudaFree(db); db = nullptr;
+    // The stream belongs to the context the reset destroys, so it is destroyed
+    // first. Destroying it after the reset handed a dead handle to the runtime,
+    // and the proof ended in an access violation in about one run in four.
+    cudaStreamDestroy(stream);
     cudaDeviceReset();  // device-local context is never assumed alive
     cudaMemGetInfo(&freeB, &totalB);
     const std::size_t after_teardown_free = freeB;
@@ -138,7 +142,6 @@ int main() {
 
     // 16-17. Release everything; verify cleanup and bounded memory recovery.
     cudaFree(dout); cudaFree(da); cudaFree(db);
-    cudaStreamDestroy(stream);
     cudaDeviceReset();
     cudaMemGetInfo(&freeB, &totalB);
     const std::size_t final_free = freeB;
