@@ -66,8 +66,8 @@ WarmthObjectId WarmthFabric::register_object(WarmthCategory category, const std:
     if (artifact) o.set_artifact(*artifact);
     if (replica) o.set_replica(*replica);
     if (engine) o.set_engine(*engine);
-    o.set_warmth_generation(gen_.warmth);
     std::lock_guard<std::mutex> g(mutex_);
+    o.set_warmth_generation(gen_.warmth);
     objects_[id] = std::move(o);
     return id;
 }
@@ -182,7 +182,7 @@ bool WarmthFabric::warm(const WarmthObjectId& id, WarmthAction action, double* m
         reservation = budget_.reserve(WarmthBudgetKind::DEVICE_MEMORY, kDefaultWarmBytes, "warm", &err);
         if (reservation == 0) return false; // infeasible under budget
         op_reservation = budget_.reserve(WarmthBudgetKind::CONCURRENT_WARMING_OPS, 1, "warm", &err);
-        if (!transition_allowed(o->state(), WarmthState::PREPARING)) { budget_.release(reservation); if (op_reservation) budget_.release(op_reservation); return false; }
+        if (op_reservation == 0 || !transition_allowed(o->state(), WarmthState::PREPARING)) { budget_.release(reservation); if (op_reservation) budget_.release(op_reservation); return false; }
         o->transition(WarmthState::PREPARING, "warming");
     }
     // Phase 2: execute the warming operation (blocking backend work is outside
@@ -197,6 +197,8 @@ bool WarmthFabric::warm(const WarmthObjectId& id, WarmthAction action, double* m
         if (op_reservation) budget_.release(op_reservation);
         auto* o = find_locked(id);
         if (!o) return false;
+        // Invalidated, evicted or decayed meanwhile: this result is obsolete.
+        if (o->state() != WarmthState::PREPARING && !o->execution_ready()) return false;
         if (success) {
             o->transition(WarmthState::WARM, "warm_completed");
             o->clear_invalidation_reason();
@@ -254,6 +256,11 @@ std::size_t WarmthFabric::outstanding_reservations() const {
 void WarmthFabric::bump_dependency_generation() {
     std::lock_guard<std::mutex> g(mutex_);
     gen_.dependency = gen_.dependency.next();
+    // What was prepared against the old dependencies is not ready any more.
+    for (auto& kv : objects_) {
+        const auto res = decay_object(kv.second, cfg_.policy.decay, now_ms(), false, true);
+        if (res.changed) kv.second.transition(res.state, decay_reason_name(res.reason));
+    }
 }
 void WarmthFabric::bump_warmth_generation() {
     std::lock_guard<std::mutex> g(mutex_);
@@ -382,7 +389,8 @@ Snapshot WarmthFabric::snapshot() const {
     s.policy_generation = gen_.policy;
     s.epoch = CoordinatorEpoch(1);
     s.policy = cfg_.policy;
-    s.objects = objects();
+    s.objects.reserve(objects_.size());
+    for (const auto& kv : objects_) s.objects.push_back(kv.second);
     return s;
 }
 
@@ -402,8 +410,9 @@ bool WarmthFabric::recover(const std::string& path, std::string* err) {
     // state is never assumed alive across a restart.
     objects_.clear();
     for (auto& o : snap->objects) {
-        if (is_execution_ready(o.state()) || o.state() == WarmthState::HOT) {
-            o.transition(WarmthState::DISCOVERED, "restart_revalidation");
+        // The state machine has no edge from HOT to DISCOVERED, hence restore_state.
+        if (is_execution_ready(o.state()) || o.state() == WarmthState::PREPARING) {
+            o.restore_state(WarmthState::DISCOVERED, "restart_revalidation");
         }
         o.set_invalidation_reason("restart_revalidation_required");
         o.set_dimension(DimensionIndex::CudaContextReadiness, DimensionStatus::COLD);
@@ -414,7 +423,10 @@ bool WarmthFabric::recover(const std::string& path, std::string* err) {
         objects_[o.id()] = std::move(o);
     }
     cfg_.policy = snap->policy;
-    budget_ = BudgetTracker(snap->policy.budgets);
+    cfg_.policy.generation = gen_.policy;   // a snapshot whose two policy generations differ is refused
+    // Only the limits change: reservations of warming under way stay accounted.
+    for (int k = 0; k <= static_cast<int>(WarmthBudgetKind::WARM_REPLICAS); ++k)
+        budget_.set_limit(static_cast<WarmthBudgetKind>(k), snap->policy.budgets.get(static_cast<WarmthBudgetKind>(k)));
     return true;
 }
 

@@ -26,6 +26,8 @@ void reach_warm(WarmthObject& o, const char* why) {
 }
 } // namespace
 
+Coordinator::Coordinator() : Coordinator(Config{}) {}
+
 Coordinator::Coordinator(Config cfg) : cfg_(std::move(cfg)) {
     policy_ = WarmthPolicy::defaults(PolicyGeneration(1));
     policy_gen_ = PolicyGeneration(1);
@@ -86,11 +88,53 @@ DependencyGeneration Coordinator::dependency_generation() const { return Depende
 void Coordinator::bump_dependency_generation() {
     std::lock_guard<std::mutex> g(mutex_);
     dep_gen_value_.store(dep_gen_value_.load() + 1);
+    // What was prepared against the old dependencies is not ready any more.
+    for (auto& kv : objects_) {
+        const auto next = decay_object(kv.second, policy_.decay, now_ms(), false, true);
+        if (next.changed) kv.second.transition(next.state, decay_reason_name(next.reason));
+    }
+    drop_attempts_locked(nullptr);
 }
 void Coordinator::bump_warmth_generation() {
     std::lock_guard<std::mutex> g(mutex_);
     warmth_gen_value_.store(warmth_gen_value_.load() + 1);
+    drop_attempts_locked(nullptr);
 }
+
+// Attempts whose result can no longer be accepted (issued under older authority,
+// or over a connection that is gone) give their budget back and are settled.
+// Without a worker every attempt is dropped.
+void Coordinator::drop_attempts_locked(const WorkerId* worker) {
+    bool settled = false;
+    for (auto it = in_flight_.begin(); it != in_flight_.end();) {
+        if (worker && it->second.worker != *worker) { ++it; continue; }
+        budget_.release(it->second.reservation_id);
+        if (it->second.op_reservation_id) budget_.release(it->second.op_reservation_id);
+        if (worker) {
+            const auto obj = objects_.find(it->second.object);
+            if (obj != objects_.end()) obj->second.transition(WarmthState::FAILED, "worker_disconnect");
+        }
+        it = in_flight_.erase(it);
+        settled = true;
+    }
+    in_flight_count_.store(in_flight_.size());
+    if (settled) notify_settled();
+}
+
+// warm_replica_limit counts the replicas that are warm or being warmed. An
+// object without a replica counts by itself.
+bool Coordinator::replica_admitted_locked(const WarmthObjectId& object) const {
+    if (cfg_.warm_replica_limit == 0) return true;
+    const auto replica_of = [this](const WarmthObjectId& id) {
+        const auto it = objects_.find(id);
+        return it != objects_.end() && it->second.replica() ? *it->second.replica() : id;
+    };
+    std::set<Id128> warm{replica_of(object)};
+    for (const auto& kv : objects_) if (kv.second.execution_ready()) warm.insert(replica_of(kv.first));
+    for (const auto& kv : in_flight_) warm.insert(replica_of(kv.second.object));
+    return warm.size() <= cfg_.warm_replica_limit;
+}
+
 void Coordinator::roll_epoch() {
     std::lock_guard<std::mutex> g(mutex_);
     epoch_.store(epoch_.load().next());
@@ -107,13 +151,7 @@ void Coordinator::roll_epoch() {
         o.set_dimension(DimensionIndex::GraphReadiness, DimensionStatus::COLD);
         o.set_dimension(DimensionIndex::AllocatorReadiness, DimensionStatus::COLD);
     }
-    for (const auto& kv : in_flight_) {
-        budget_.release(kv.second.reservation_id);
-        if (kv.second.op_reservation_id) budget_.release(kv.second.op_reservation_id);
-    }
-    if (!in_flight_.empty()) in_flight_count_.store(0);
-    in_flight_.clear();
-    notify_settled();
+    drop_attempts_locked(nullptr);
 }
 
 // Wake wait_until_settled() after in_flight_count_ changed. Taking warm_mutex_
@@ -184,7 +222,13 @@ void Coordinator::handle_frame(std::shared_ptr<ConnState> cs, const proto::Frame
                     // boot. Reject rather than silently re-registering stale authority.
                     ack.accepted = false;
                     ack.reason = "stale boot (worker already registered)";
+                } else if (cs->registered && cs->id != h.worker) {
+                    // The first worker would stay registered after this connection ends.
+                    ack.accepted = false;
+                    ack.reason = "connection already registered another worker";
                 } else {
+                    // The same worker on a new connection: nothing sent over the old one is answered.
+                    if (wit != workers_.end() && wit->second != cs) drop_attempts_locked(&h.worker);
                     auto it = last_boot_.find(h.worker);
                     if (it != last_boot_.end() && it->second != h.boot)
                         invalidate_worker_objects_locked(h.worker);
@@ -196,7 +240,7 @@ void Coordinator::handle_frame(std::shared_ptr<ConnState> cs, const proto::Frame
                         auto oit = objects_.find(o.id());
                         if (oit == objects_.end()) {
                             WarmthObject copy = o;
-                            if (is_execution_ready(copy.state())) copy.transition(WarmthState::DISCOVERED, "observed-not-live");
+                            if (is_execution_ready(copy.state())) copy.restore_state(WarmthState::DISCOVERED, "observed-not-live");
                             copy.set_provenance(Provenance::REPORTED);
                             objects_[copy.id()] = std::move(copy);
                         }
@@ -227,7 +271,7 @@ void Coordinator::handle_frame(std::shared_ptr<ConnState> cs, const proto::Frame
                         auto oit = objects_.find(o.id());
                         if (oit == objects_.end()) {
                             WarmthObject copy = o;
-                            if (is_execution_ready(copy.state())) copy.transition(WarmthState::DISCOVERED, "observed-not-live");
+                            if (is_execution_ready(copy.state())) copy.restore_state(WarmthState::DISCOVERED, "observed-not-live");
                             copy.set_provenance(Provenance::REPORTED);
                             objects_[copy.id()] = std::move(copy);
                         } else {
@@ -307,35 +351,27 @@ void Coordinator::handle_frame(std::shared_ptr<ConnState> cs, const proto::Frame
         case proto::MessageType::PING:
             send_frame_plain(cs->conn, cs->send_mutex, proto::MessageType::PONG);
             return;
-        case proto::MessageType::SHUTDOWN:
+        case proto::MessageType::SHUTDOWN: {
+            // The worker leaves: closing its connection ends its run() and settles its attempts.
+            std::lock_guard<std::mutex> g(mutex_);
+            cs->conn.close();
             return;
+        }
         default:
             return;
     }
 }
 
 void Coordinator::on_disconnect(std::shared_ptr<ConnState> cs) {
-    bool settled = false;
-    {
     std::lock_guard<std::mutex> g(mutex_);
     if (!cs->registered) return;
     auto it = workers_.find(cs->id);
-    if (it != workers_.end() && it->second == cs) {
-        workers_.erase(it);
-        // Attempts dispatched to the departed worker can no longer complete:
-        // release their budget and fail them, so the budget balances and
-        // wait_until_settled() returns instead of waiting forever.
-        for (auto ait = in_flight_.begin(); ait != in_flight_.end();) {
-            if (ait->second.worker != cs->id) { ++ait; continue; }
-            budget_.release(ait->second.reservation_id);
-            if (ait->second.op_reservation_id) budget_.release(ait->second.op_reservation_id);
-            auto fit = objects_.find(ait->second.object);
-            if (fit != objects_.end()) fit->second.transition(WarmthState::FAILED, "worker_disconnect");
-            ait = in_flight_.erase(ait);
-            if (in_flight_count_.load() > 0) in_flight_count_.fetch_sub(1);
-            settled = true;
-        }
-    }
+    if (it == workers_.end() || it->second != cs) return;   // the worker is still there, on a newer connection
+    workers_.erase(it);
+    // Attempts dispatched to the departed worker can no longer complete:
+    // release their budget and fail them, so the budget balances and
+    // wait_until_settled() returns instead of waiting forever.
+    drop_attempts_locked(&cs->id);
     auto oit = worker_objects_.find(cs->id);
     if (oit != worker_objects_.end()) {
         for (const auto& oid : oit->second) {
@@ -350,8 +386,6 @@ void Coordinator::on_disconnect(std::shared_ptr<ConnState> cs) {
             o.set_dimension(DimensionIndex::AllocatorReadiness, DimensionStatus::SUSPECT);
         }
     }
-    }
-    if (settled) notify_settled();
 }
 
 void Coordinator::invalidate_worker_objects_locked(const WorkerId& worker) {
@@ -389,6 +423,7 @@ bool Coordinator::issue_warm(const WarmthObjectId& object, WarmthAction action, 
             target = workers_.begin()->second;
             if (!target->registered) return false;
         }
+        if (!replica_admitted_locked(object)) return false;
         BudgetError err;
         reservation = budget_.reserve(WarmthBudgetKind::DEVICE_MEMORY, kDefaultWarmBytes, "warm", &err);
         if (reservation == 0) return false; // budget exhausted -> infeasible
@@ -398,6 +433,7 @@ bool Coordinator::issue_warm(const WarmthObjectId& object, WarmthAction action, 
         in_flight_count_.fetch_add(1);
         topic.epoch = epoch_.load().value();
         topic.warmth_gen = warmth_gen_value_.load();
+        topic.dep_gen = dep_gen_value_.load();
         WarmCmd cmd; cmd.object = object; cmd.action = action; cmd.attempt = attempt.value();
         topic.cmds.push_back(cmd);
     }

@@ -40,7 +40,8 @@ public:
         std::uint64_t warm_replica_limit = 0; // 0 = unlimited
     };
 
-    explicit Coordinator(Config cfg = {});
+    Coordinator();
+    explicit Coordinator(Config cfg);
     ~Coordinator();
     Coordinator(const Coordinator&) = delete;
     Coordinator& operator=(const Coordinator&) = delete;
@@ -103,6 +104,8 @@ private:
     void on_disconnect(std::shared_ptr<ConnState> cs);
     void invalidate_worker_objects_locked(const WorkerId& worker);
     void notify_settled();
+    void drop_attempts_locked(const WorkerId* worker);
+    bool replica_admitted_locked(const WarmthObjectId& object) const;
 
     bool send_frame(net::TcpConnection& conn, std::mutex& send_mutex,
                     proto::MessageType type, std::vector<std::uint8_t> payload);

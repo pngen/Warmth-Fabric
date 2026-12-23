@@ -295,7 +295,7 @@ static bool spawn_child(const std::string& exe, const std::vector<std::string>& 
     const int n = MultiByteToWideChar(CP_UTF8, 0, cmdline.c_str(), -1, nullptr, 0);
     std::wstring wcmd(static_cast<std::size_t>(n) - 1, L' ');
     MultiByteToWideChar(CP_UTF8, 0, cmdline.c_str(), -1, wcmd.data(), n);
-    STARTUPINFOW si{ sizeof(si) };
+    STARTUPINFOW si{}; si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
     si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
     if (!CreateProcessW(nullptr, wcmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) return false;

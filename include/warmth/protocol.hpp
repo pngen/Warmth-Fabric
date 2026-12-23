@@ -180,7 +180,7 @@ public:
         v = 0; for (int k = 0; k < 8; ++k) v = (v << 8) | b[k];
         return true;
     }
-    bool f64(double& d) { std::uint64_t bits = 0; if (!u64(bits)) return false; std::memcpy(&d, &bits, sizeof(d)); return true; }
+    bool f64(double& d) { std::uint64_t bits = 0; if (!u64(bits)) return false; std::memcpy(&d, &bits, sizeof(d)); return std::isfinite(d); }
     bool id(Id128& out) {
         std::uint8_t b[16]; if (!take(16)) return false;
         for (int k = 0; k < 16; ++k) b[k] = s_[i_ - 16 + k];

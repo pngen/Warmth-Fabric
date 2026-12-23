@@ -107,7 +107,8 @@ bool TcpListener::listen(const std::string& host, std::uint16_t port) {
     // Reuse a recently-used address port quickly.
     int yes = 1;
 #ifdef _WIN32
-    ::setsockopt(sock_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof(yes));
+    // On Windows SO_REUSEADDR would let a second coordinator take the same port.
+    ::setsockopt(sock_, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&yes), sizeof(yes));
 #else
     ::setsockopt(sock_, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
 #endif
@@ -118,8 +119,9 @@ bool TcpListener::listen(const std::string& host, std::uint16_t port) {
     addr.sin_port = htons(port);
     if (host == "localhost" || host == "127.0.0.1" || host.empty()) {
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    } else {
-        inet_pton(AF_INET, host.c_str(), &addr.sin_addr);
+    } else if (inet_pton(AF_INET, host.c_str(), &addr.sin_addr) != 1) {
+        close();   // an address that cannot be read is an error, not "every interface"
+        return false;
     }
     if (::bind(sock_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) { close(); return false; }
     if (::listen(sock_, 16) != 0) { close(); return false; }
@@ -179,7 +181,7 @@ TcpConnection connect(const std::string& host, std::uint16_t port) {
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
-    inet_pton(AF_INET, host.c_str(), &addr.sin_addr);
+    inet_pton(AF_INET, host == "localhost" ? "127.0.0.1" : host.c_str(), &addr.sin_addr);
     if (::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
 #ifdef _WIN32
         ::closesocket(s);

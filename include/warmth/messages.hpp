@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -55,6 +56,7 @@ struct WarmTopic {
     std::uint64_t epoch = 0;
     std::uint64_t warmth_gen = 0;
     std::vector<WarmCmd> cmds;
+    std::optional<std::uint64_t> dep_gen;   // last on the wire; absent from older coordinators
 };
 
 struct WarmResult {
@@ -99,6 +101,7 @@ inline void encode_warm_topic(proto::WireEncoder& w, const WarmTopic& t) {
     w.u64(t.epoch); w.u64(t.warmth_gen);
     w.u32(static_cast<std::uint32_t>(t.cmds.size()));
     for (const auto& c : t.cmds) { w.id(c.object); w.u8(static_cast<std::uint8_t>(c.action)); w.u64(c.attempt); }
+    if (t.dep_gen) w.u64(*t.dep_gen);
 }
 inline void encode_warm_result(proto::WireEncoder& w, const WarmResult& r) {
     w.id(r.boot); w.u64(r.epoch); w.u64(r.warmth_gen); w.u64(r.dep_gen);
@@ -108,6 +111,7 @@ inline void encode_warm_result(proto::WireEncoder& w, const WarmResult& r) {
 inline void encode_error(proto::WireEncoder& w, const ErrorPayload& e) { w.str(e.message); }
 
 // ---- decoders ----
+constexpr bool known_action(std::uint8_t a) noexcept { return a <= static_cast<std::uint8_t>(WarmthAction::INIT_ENGINE); }
 inline bool decode_hello(proto::WireDecoder& r, Hello& h) {
     if (!r.u32(h.protocol_version)) return false;
     if (!r.id(h.worker) || !r.id(h.boot) || !r.id(h.node)) return false;
@@ -127,8 +131,8 @@ inline bool decode_hello(proto::WireDecoder& r, Hello& h) {
 inline bool decode_hello_ack(proto::WireDecoder& r, HelloAck& a) {
     std::uint8_t acc = 0; if (!r.u8(acc)) return false; a.accepted = acc != 0;
     if (!r.str(a.reason)) return false;
-    if (!r.u64(a.epoch)) return false; if (!r.u64(a.warmth_gen)) return false;
-    if (!r.u64(a.dep_gen)) return false; if (!r.u64(a.policy_gen)) return false;
+    if (!r.u64(a.epoch) || !r.u64(a.warmth_gen)) return false;
+    if (!r.u64(a.dep_gen) || !r.u64(a.policy_gen)) return false;
     return true;
 }
 inline bool decode_report(proto::WireDecoder& r, ReportPayload& p) {
@@ -145,17 +149,21 @@ inline bool decode_warm_topic(proto::WireDecoder& r, WarmTopic& t) {
     if (nc > 4096) return false;
     for (std::uint32_t i = 0; i < nc; ++i) {
         WarmCmd c; std::uint8_t act = 0;
-        if (!r.id(c.object)) return false; if (!r.u8(act)) return false; if (!r.u64(c.attempt)) return false;
+        if (!r.id(c.object) || !r.u8(act) || !r.u64(c.attempt)) return false;
+        if (!known_action(act)) return false;
         c.action = static_cast<WarmthAction>(act);
         t.cmds.push_back(c);
     }
+    if (r.remaining() == 0) return true;
+    std::uint64_t dep = 0; if (!r.u64(dep)) return false;
+    t.dep_gen = dep;
     return true;
 }
 inline bool decode_warm_result(proto::WireDecoder& r, WarmResult& res) {
     if (!r.id(res.boot)) return false;
     if (!r.u64(res.epoch) || !r.u64(res.warmth_gen) || !r.u64(res.dep_gen)) return false;
     if (!r.id(res.object)) return false;
-    std::uint8_t act = 0; if (!r.u8(act)) return false; res.action = static_cast<WarmthAction>(act);
+    std::uint8_t act = 0; if (!r.u8(act) || !known_action(act)) return false; res.action = static_cast<WarmthAction>(act);
     if (!r.u64(res.attempt)) return false;
     std::uint8_t ok = 0; if (!r.u8(ok)) return false; res.success = ok != 0;
     if (!r.f64(res.duration_ms)) return false;

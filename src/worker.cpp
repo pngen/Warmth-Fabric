@@ -69,6 +69,10 @@ void Worker::handle_frame(const proto::Frame& frame, WarmHook& hook) {
         case proto::MessageType::WARM_TOPIC: {
             WarmTopic topic;
             if (!decode_warm_topic(dec, topic)) return;
+            // The command carries the authority it was issued under, which may be
+            // newer than the one of the handshake; results answer under it.
+            epoch_ = topic.epoch; warmth_gen_ = topic.warmth_gen;
+            if (topic.dep_gen) dep_gen_ = *topic.dep_gen;
             for (const auto& cmd : topic.cmds) {
                 WarmResult res;
                 res.boot = cfg_.boot;

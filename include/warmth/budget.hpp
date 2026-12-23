@@ -70,6 +70,9 @@ struct BudgetLimits {
     }
 };
 
+#ifdef OVERFLOW   // <math.h> of MinGW
+#undef OVERFLOW
+#endif
 enum class BudgetError : std::uint8_t {
     NONE = 0,
     LIMIT_EXCEEDED = 1,

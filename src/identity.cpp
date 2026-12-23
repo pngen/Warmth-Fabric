@@ -12,7 +12,7 @@ namespace warmth {
 
 namespace {
 std::mt19937_64& rng() {
-    static std::mt19937_64 engine = [] {
+    thread_local std::mt19937_64 engine = [] {   // one per thread: the engine is not thread-safe
         std::random_device rd;
         const std::uint64_t a = static_cast<std::uint64_t>(std::chrono::high_resolution_clock::now().time_since_epoch().count());
         const std::uint64_t b = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());

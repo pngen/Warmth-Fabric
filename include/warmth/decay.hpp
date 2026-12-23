@@ -81,7 +81,7 @@ inline DecayResult decay_object(
         return out;
     }
 
-    if (dependency_changed) {
+    if (dependency_changed && policy.decay_on_dependency_change) {
         if (obj.state() != WarmthState::STALE) {
             out.changed = true; out.state = WarmthState::STALE; out.reason = DecayReason::DEPENDENCY_GENERATION_CHANGE;
             return out;

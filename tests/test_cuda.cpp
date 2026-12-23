@@ -19,7 +19,7 @@ static std::string self_dir() {
 }
 static bool run_cuda_demo() {
     const std::string exe = self_dir() + "\\\\..\\\\cuda\\\\warmth_cuda_demo.exe";
-    STARTUPINFOW si{ sizeof(si) }; PROCESS_INFORMATION pi{};
+    STARTUPINFOW si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
     const int n = MultiByteToWideChar(CP_UTF8, 0, exe.c_str(), -1, nullptr, 0);
     std::wstring wcmd(static_cast<std::size_t>(n) - 1, L' ');
     MultiByteToWideChar(CP_UTF8, 0, exe.c_str(), -1, wcmd.data(), n);

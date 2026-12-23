@@ -46,6 +46,8 @@ else()
     target_compile_options(warmth PRIVATE -Wall -Wextra -Werror)
 endif()
 
+find_package(Threads REQUIRED)
+target_link_libraries(warmth PUBLIC Threads::Threads)
 if(WIN32)
     target_link_libraries(warmth PRIVATE ws2_32)
 endif()

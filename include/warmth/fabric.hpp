@@ -84,8 +84,8 @@ public:
     bool save(const std::string& path, std::string* err = nullptr) const;
     bool recover(const std::string& path, std::string* err = nullptr);
 
-    [[nodiscard]] WarmthGeneration warmth_generation() const { return gen_.warmth; }
-    [[nodiscard]] DependencyGeneration dependency_generation() const { return gen_.dependency; }
+    [[nodiscard]] WarmthGeneration warmth_generation() const { std::lock_guard<std::mutex> g(mutex_); return gen_.warmth; }
+    [[nodiscard]] DependencyGeneration dependency_generation() const { std::lock_guard<std::mutex> g(mutex_); return gen_.dependency; }
 
 private:
     struct Generations {

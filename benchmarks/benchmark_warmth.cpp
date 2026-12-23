@@ -34,8 +34,9 @@ int main() {
         std::atomic<bool> go{false}; std::atomic<bool> done{false};
         std::vector<std::thread> ths;
         t0 = std::chrono::steady_clock::now();
-        for (int t=0;t<T;++t) ths.emplace_back([&,t]{ while(!go.load()) std::this_thread::yield();
-            for (int r=0;r<3;++r) for (const auto& id : ids) (void)f.get(id); done.store(true); });
+        for (int t=0;t<T;++t) ths.emplace_back([&]{ while(!go.load()) std::this_thread::yield();
+            for (int r=0;r<3;++r) for (const auto& id : ids) (void)f.get(id);
+            done.store(true); });
         go.store(true);
         for (auto& th : ths) th.join();
         std::printf("%d-thread mutation: %d ops in %.2f ms\n", T, 3*N, ms(t0));

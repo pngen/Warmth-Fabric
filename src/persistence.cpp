@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <fstream>
 #include <algorithm>
+#include <filesystem>
 #include <utility>
 
 #include "warmth/detail/hash.hpp"
@@ -426,10 +427,20 @@ std::optional<Snapshot> decode_snapshot(std::span<const std::uint8_t> bytes, std
 bool save_snapshot_file(const std::string& path, const Snapshot& snapshot, std::string* out_error) {
     try {
         const auto bytes = encode_snapshot(snapshot);
-        std::ofstream f(path, std::ios::binary | std::ios::trunc);
-        if (!f) { if (out_error) *out_error = "cannot open " + path; return false; }
-        f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-        if (!f) { if (out_error) *out_error = "write failed"; return false; }
+        // The previous snapshot is replaced only by a complete one that can be read back.
+        std::string invalid;
+        if (!decode_snapshot(bytes, &invalid)) { if (out_error) *out_error = "invalid snapshot: " + invalid; return false; }
+        const std::string tmp = path + ".tmp";
+        std::error_code ec;
+        {
+            std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+            if (!f) { if (out_error) *out_error = "cannot open " + tmp; return false; }
+            f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            f.close();
+            if (!f) { std::filesystem::remove(tmp, ec); if (out_error) *out_error = "write failed"; return false; }
+        }
+        std::filesystem::rename(tmp, path, ec);
+        if (ec) { if (out_error) *out_error = "cannot replace " + path + ": " + ec.message(); std::filesystem::remove(tmp, ec); return false; }
         return true;
     } catch (const std::exception& e) {
         if (out_error) *out_error = e.what();
